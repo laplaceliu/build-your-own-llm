@@ -1,0 +1,14 @@
+# 注意：chat/ 是核心源码目录（chat_template / generator / tools / dispatcher），
+# 必须入库。早期 Python 版本曾把它列为忽略项，迁移到 C++ 后已解除。
+# data/smoke/ 不再忽略：toolcall-smoke.json 是 12 条 smoke 用例，读者无它跑不了
+# ./scripts/run.sh smoke（书稿 12.4），DATA.md 也承诺它入库。
+data/raw/
+data/*.json
+data/*.jsonl
+data/toolcall-sft*.pth
+data/*.pth.bak
+build*/
+result*.json
+logs/*.log
+logs/*.nohup.log
+logs/*.json

@@ -1,0 +1,36 @@
+# ---- CMake / C++ 构建产物 ----
+build/
+**/build/
+*.o
+*.a
+*.so
+
+# ---- Node.js / VitePress 文档产物 ----
+node_modules/
+docs/.vitepress/cache/
+docs/.vitepress/dist/
+
+# ---- IDE / 编辑器 ----
+.idea/
+.vscode/
+*.swp
+*~
+
+# ---- 系统 / 临时 ----
+.DS_Store
+*.pyc
+__pycache__/
+
+# ---- 大模型权重与训练检查点（数百 MB，不入库）----
+**/gpt2*.safetensors
+**/model.pth
+**/model_and_optimizer.pth
+**/*-sft.pth
+**/data/*.pth
+**/instruction-data-with-response.json
+
+# ---- 统一数据与权重目录 ----
+# 所有数据集、预训练权重、训练产物都集中在仓库根的 data/，各章 data 是软链接。
+# 内容一律由 ./scripts/download-data.sh 与 download-weights.sh 重建，不入库。
+/data/
+Sky-T1_data_17k.json
