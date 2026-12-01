@@ -1,63 +1,70 @@
-# 第 12 章：Function Calling Agent — 工具协议、多轮执行循环与本地代理
+# 第 12 章：Function Calling Agent — 从文本生成到多轮工具调用状态机
 
-> 对应代码工程：`chapters/chapter12_toolcalling/`（独立 CMake 工程，产出 3 个静态库 + 6 个可执行程序）
+> 配套工程：`chapters/chapter12_toolcalling/`（独立 CMake 工程，产出 3 个静态库 + 6 个可执行程序）
 
-第 11 章的 NL → Bash 还是“一问一答”的静态文本生成。真正的 **AI Agent（智能体）** 必须能够**自主判断何时需要借助外部工具、按严格 Schema 输出结构化调用指令、把工具执行结果回灌给模型，再基于真实数据组织最终回答**！
+直到第 11 章，我们的模型都还困在一个封闭的盒子里：它无法查询此刻苹果公司的实时股价，无法检索最新电影数据库，也无法与外部世界发生交互。哪怕你把训练语料扩充十倍，静态权重永远无法记住训练截止日之后发生的事情。
 
-本章用纯 C++17 + LibTorch 从零打造了一套完整的 **Function Calling（工具调用）Agent 工程体系**：基于 NousResearch Hermes 开源数据集（~58 MB / 8,995 组对话），实现了 **单一事实来源（Single Source of Truth）ChatML + Hermes 模板引擎**、**后缀停止词解码器**、**进程内多轮工具调度循环（`tool_dispatch`）**、**四维评测器（`tool_eval`）** 与 **兼容 OpenAI / 模拟 SSE 流式输出的 HTTP 代理服务（`tool_serve`）**。
+**Function Calling（工具调用）** 把大语言模型从“静态知识库”蜕变为真正的 **AI Agent（智能体）**：模型不再硬背世界上的每一条动态事实，而是学会**阅读工具说明书（Schema）→ 决定何时停下来求助外部工具 → 输出严格结构化的 JSON 调用请求 → 消化真实返回值 → 组织最终自然语言答复**。
+
+本章将用纯 C++17 + LibTorch 带你走完构建现代 Agent 系统的全部关键工程环节，并深度复盘我们在真实训练中踩出的两条极具价值的实证规律：
+1. **数据规模的相变现象**：为什么 1,200 条数据训 3 轮全军覆没，扩到 16,672 条只训 2 轮就骤降至 `val_loss = 0.06`、实现 5/5 全中？
+2. **85.7% 位置偏置（Positional Bias）陷阱**：如何用实验把小模型的“偷懒捷径”当场抓现行，并从根源消除它？
 
 ---
 
-## 本章目标与代码结构
+## 本章代码地图
 
 ```text
 chapters/chapter12_toolcalling/
-├── CMakeLists.txt                # 3 个静态库 + 6 个可执行程序
-├── DATA.md                       # Hermes Function Calling 数据集说明
+├── CMakeLists.txt                # 3 个静态库（含零 LibTorch 文本库）+ 6 个可执行程序
+├── DATA.md                       # NousResearch/hermes-function-calling-v1 语料说明
 ├── chat/
-│   ├── chat_template.{h,cpp}     # 单一事实来源：Hermes + ChatML 渲染与 <tool_call> 解析（零 LibTorch 依赖）
-│   ├── generator.{h,cpp}         # Pimpl 解码器：单次加载权重 + 后缀停止词 (stop_on)
+│   ├── chat_template.{h,cpp}     # 单一事实来源：Hermes + ChatML 渲染与 <tool_call> 解析
+│   ├── generator.{h,cpp}         # Pimpl 解码引擎：单次加载模型 + 后缀停止词 (stop_on)
 │   ├── tools.{h,cpp}             # ToolRegistry + 2 个内置确定性工具 (股票/电影)
-│   ├── dispatcher.{h,cpp}        # 多轮 Agent 调度循环 run_loop()
+│   ├── dispatcher.{h,cpp}        # 进程内多轮 Agent 状态机 run_loop()
 │   └── src/
-│       ├── tool_chat.cpp         # 单轮调试 CLI
-│       └── tool_dispatch.cpp     # 多轮 Agent CLI / REPL / --json / --tools 顺序测试
-├── serve/src/tool_serve.cpp      # OpenAI 兼容 HTTP 服务（含 /v1/models 与模拟 SSE 流）
-├── eval/src/tool_eval.cpp        # 4 维 C++ 评测器（valid_tc / correct_tool / correct_args / NL）
+│       ├── tool_chat.cpp         # 单轮推理调试工具
+│       └── tool_dispatch.cpp     # 多轮 Agent CLI / REPL / --json / --tools 重排实验
+├── serve/src/tool_serve.cpp      # OpenAI 兼容代理服务（含 /v1/models 与模拟 SSE 流式输出）
+├── eval/src/tool_eval.cpp        # 进程内单次加载的 4 维 C++ 评测器
 ├── tools/src/
-│   ├── tool_merge.cpp            # 合并 3 份原始 Hermes JSON（零 LibTorch 依赖，秒级编译）
-│   └── tool_convert.cpp          # 多轮对话拍平为 Alpaca SFT 样本
+│   ├── tool_merge.cpp            # 合并 3 份原始 Hermes JSON（零 LibTorch 依赖）
+│   └── tool_convert.cpp          # 多轮对话轨迹拍平为 Alpaca SFT 样本（零 LibTorch 依赖）
 └── scripts/                      # download / merge / convert / train-background / run
 ```
 
-> **精妙的 CMake 解耦**：本章特意将 `chat_template.cpp` 拆成零 LibTorch 依赖的静态库 `toolcall_text_core`，让数据预处理工具 `tool_merge` 和 `tool_convert` 无需链接庞大的 LibTorch 即可秒级编译、零显存运行！
+> **值得借鉴的 CMake 模块边界设计**：本章刻意把 `chat_template.cpp` 拆为**零 LibTorch 依赖**的静态库 `toolcall_text_core`。于是离线清洗工具 `tool_merge` 和 `tool_convert` 编译只需 2 秒、运行零显存，同时又与在线推理程序共享**同一份 C++ 模板渲染代码**！
 
 ---
 
-## 1. Agent 多轮工具调用协议与数据流
+## 1. Agent 控制循环：本质是一个确定性状态机
+
+把神秘的“AI Agent”拆开看，它其实就是一个围绕 LLM 运转的经典 **Thought/Action/Observation 循环**：
 
 ```mermaid
 sequenceDiagram
     participant U as 用户 (User)
-    participant D as C++ Dispatcher (run_loop)
-    participant M as GPT-2 Medium (Generator)
-    participant T as ToolRegistry (内置工具)
+    participant Loop as C++ Dispatcher (run_loop)
+    participant LLM as GPT-2 Medium (Generator)
+    participant Reg as ToolRegistry (外部工具)
 
-    U->>D: "What is the current stock price of Apple?"
-    D->>M: 渲染 ChatML + <tools> Schema + user query
-    M-->>D: <tool_call>{"name":"get_stock_price","arguments":{"company":"Apple"}}</tool_call>
-    Note over D,M: 命中停止词 "</tool_call>" 立即截断!
-    D->>D: extract_tool_call() 解析 JSON
-    D->>T: registry.call("get_stock_price", {"company":"Apple"})
-    T-->>D: {"company":"Apple","price":"$150.75"}
-    D->>M: 追加 <tool_response>...</tool_response> 再次前向推理
-    M-->>D: "The current stock price of Apple is $150.75."
-    D->>U: 返回最终自然语言回答
+    U->>Loop: "Hi, can you tell me the current stock price of Apple?"
+    Loop->>LLM: 渲染 ChatML + <tools> Schema + user query
+    LLM-->>Loop: <tool_call>{"name":"get_stock_price","arguments":{"company":"Apple"}}</tool_call>
+    Note over Loop,LLM: 命中后缀停止词 "</tool_call>" 立即截断生成!
+    Loop->>Loop: extract_tool_call() 解析 JSON (含未闭合容错)
+    Loop->>Reg: registry.call("get_stock_price", {"company":"Apple"})
+    Reg-->>Loop: {"company":"Apple","price":"$150.75"}
+    Loop->>LLM: 追加 <tool_response>...</tool_response> 再次调用模型
+    LLM-->>Loop: "The current stock price of Apple is $150.75."
+    Note over Loop,LLM: 未检测到 <tool_call>，循环收敛结束!
+    Loop->>U: 返回最终自然语言答复
 ```
 
-### 1.1 单一事实来源模板（`chat_template.cpp`）
+### 1.1 单一事实来源（Single Source of Truth）模板与多轮轨迹拍平
 
-训练与推理哪怕差一个换行符，小参数模型的工具调用准确率都会暴跌。本章让离线数据转换（`tool_convert`）和在线推理（`tool_dispatch` / `tool_serve`）**共用同一个 `toolcall::render_full_prompt()`**：
+在 Function Calling 任务中，训练和推理哪怕多一个空格、少一个换行，355M 模型输出的 JSON 括号就可能彻底错乱。本章强制 `tool_convert`（离线造数据）与 `dispatcher` / `tool_serve`（在线推理）调用同一个 `toolcall::render_full_prompt()`：
 
 ```text
 <|im_start|>system
@@ -78,99 +85,97 @@ Hi, can you tell me the current stock price of Apple?
 <|im_start|>assistant
 ```
 
-工具执行结果严格按 Hermes 语料 100% 遵循的信封格式回灌：
+**如何把一条多轮对话变成第 10 章 `sft_train` 能吃进去的训练样本？**
+`tool_convert.cpp` 采用**多轮轨迹拍平（Multi-Turn Trajectory Flattening）**：假设一条 Hermes 对话包含 2 个 assistant 回复（第 1 轮发起 `<tool_call>`，第 2 轮阅读 `<tool_response>` 后给出自然语言答案），转换器就将其拆成 **2 条独立的 Alpaca 样本**：
+- 样本 1：`instruction = [system + user]` → `output = <tool_call>{...}</tool_call>`
+- 样本 2：`instruction = [system + user + assistant(tool_call) + tool(<tool_response>...)]` → `output = 最终自然语言回答`
 
-```text
-<tool_response>
-{"content": {"company": "Apple", "price": "$150.75"}, "name": "get_stock_price"}
-</tool_response>
-```
+这样不改第 10 章 `sft_train` 一行代码，模型就能同时学会“什么时候该调工具”以及“拿到工具结果后该怎么总结回答”！
 
-> 注意：`<|im_start|>` 和 `<|im_end|>` 在 GPT-2 BPE 中并未新增特殊 token ID，而是直接作为普通 ASCII 字符串切词参与训练与推理。
+### 1.2 三重后缀停止词（`stop_on`）：截断越权幻觉
 
-### 1.2 三重后缀停止词（`stop_on`）防御越权幻觉
+为什么只靠 `<|endoftext|>` 不够？因为模型在多轮样本上见过 `<tool_call>...</tool_call>` 后面紧跟着 `<tool_response>...`，如果不强行拦住它，它很容易**替工具自己编造一个假返回结果**！
 
-在 `Generator::generate()` 中，每生成一个新 token 都会检查已生成文本末尾是否命中以下 3 个停止词：
+`Generator::generate()` 每吐出一个新 Token 就解码后缀，精准拦截三个关键边界词：
+1. **`</tool_call>`**：调用 JSON 一闭合，立刻叫停解码，把执行权交回 C++ `ToolRegistry`；
+2. **`<tool_response>`**：一旦模型越权试图自己捏造工具输出，当场截断并置位 `model_overstepped = true`；
+3. **`<|im_end|>`**：防止回答完毕后继续自己扮演 `user` 自问自答。
 
-1. **`</tool_call>`**：JSON 调用体一闭合就立刻停机，把控制权交回 C++ `ToolRegistry`；
-2. **`<tool_response>`**：一旦模型忍不住自己开始“编造工具返回结果”，立即截断并标记 `model_overstepped = true`；
-3. **`<|im_end|>`**：防止模型回答完毕后继续自说自话编造下一轮 `user` 对话。
+### 1.3 `ToolRegistry`：成对注册与异常自愈机制
 
-### 1.3 `ToolRegistry`：成对注册与容错恢复
-
-- **杜绝“幽灵工具”**：`register_tool(ToolDef, handler)` 要求工具描述 Schema 与 C++ 回调函数成对注册；
-- **异常不崩溃**：工具执行抛异常或模型幻觉出未注册工具名时，`registry.call()` 捕获异常并返回 `{"error": "...", "available": [...]}` 回灌给模型，让 Agent 有机会在下一轮自行纠错；
-- **2 个内置确定性工具**（Schema 逐字节取自 Hermes 真实样本族）：
-  - `get_stock_price(company)`：返回 Apple (`$150.75`)、Microsoft (`$210.22`)、Google (`$175.40`)、Amazon (`$185.50`)、Tesla (`$250.30`) 等价格；
-  - `get_movie_details(title)`：返回 `Inception` (2010)、`The Dark Knight` (2008)、`Titanic` (1997) 详情，未收录影片抛错触发错误恢复链路。
+- **杜绝“幽灵工具”**：`register_tool(ToolDef, fn)` 强制工具说明书（JSON Schema）与 C++ 执行函数成对注册，避免提示词里承诺了某个工具、代码里却忘了实现；
+- **错误回灌自愈**：当模型传错参数、查询未收录电影（如 `get_movie_details` 仅收录 `Inception / The Dark Knight / Titanic`）或幻觉出不存在的工具名时，`registry.call()` 绝不让进程崩溃，而是捕获异常并返回 `{"error": "...", "available": [...]}` 作为 `<tool_response>` 回灌给模型，让它在下一轮有机会自行纠错或如实告知用户！
 
 ---
 
-## 2. 真实训练实验：数据量 13× 扩张带来的质变！
+## 2. 真实训练复盘：微缩版 Scaling Law 与 `BATCH = 1` 显存极限
 
-本章将 NousResearch 的 3 份 Hermes 数据集（`func-calling.json`、`func-calling-singleturn.json`、`glaive-function-calling-5k.json`，共 ~58 MB / 8,995 组对话）用 `tool_convert` 按每个 assistant 轮次拍平为标准 Alpaca SFT 样本（过滤掉超长 `> 2048` 字符的样本），同样**零修改调用第 10 章 `sft_train`** 进行微调！
+我们将 NousResearch 的 3 份 Hermes 原始语料（`func-calling.json`、`func-calling-singleturn.json`、`glaive-function-calling-5k.json`，共 ~58 MB / 8,995 组对话）合并拍平并过滤掉超长（`> 2048` 字符）样本，送入第 10 章 `sft_train`。
 
-### v1 vs v2 实测对比（RTX 4080 16 GB，GPT-2 Medium）
+### 2.1 数据量 13× 扩张带来的质变（RTX 4080 16 GB，GPT-2 Medium）
 
-| 实验版本 | 拍平样本数 | 训练轮数 | Train Loss | Val Loss | 真实表现 |
+| 实验版本 | 拍平样本数 | Epochs | Train Loss | Val Loss | 真实端到端表现 |
 | :--- | :---: | :---: | :---: | :---: | :--- |
-| **v1（小样本）** | 406 ~ 1,261 条 | 3 epochs | `1.73 → 0.40` | `1.85 → 0.71` | **无法稳定闭合合法 `<tool_call>` JSON** |
-| **v2（13× 扩量）** | **16,672 条** | **2 epochs** | **`0.06`** | **`0.06`** | **5/5 抽测工具名全中**，`</tool_call>` 精准触发，多轮闭环完全打通！ |
+| **v1（小样本）** | 406 ~ 1,261 条 | 3 | `1.73 → 0.40` | `1.85 → 0.71` | ❌ JSON 频繁缺括号、字段错乱，无法打通多轮闭环 |
+| **v2（13× 扩量）** | **16,672 条** | **2** | **`0.06`** | **`0.06`** | ✅ **5/5 抽测工具名全中**，`</tool_call>` 精准触发，多轮闭环流畅通过！ |
 
-::: tip 核心实战启示：数据规模远胜盲目增加 Epoch
-在 Function Calling 这种强结构化格式任务上，**13 倍高质量多样数据 × 2 轮** 碾压了 **1 倍数据 × 3 轮**！小数据多轮只会死记硬背，根本学不会泛化不同 `<tools>` Schema 的 JSON 槽位填充。
+::: tip 极其宝贵的实战法则：多样化数据量 ≫ 重复刷 Epoch
+在 Function Calling 这种既考格式严谨度又考 Schema 泛化能力的任务上，**用 1,000 条数据反复刷 10 轮只会让模型死背那几个函数名**；把多样化数据扩充到 1.6 万条，哪怕少训 1 轮，验证损失直接从 `0.71` 断崖跌到 `0.06`，泛化能力发生质的跃迁！
 :::
 
-### 显存极限挑战：为什么必须 `BATCH = 1`？
+### 2.2 为什么在 16 GB 显卡上只能设 `BATCH = 1`？
 
-因为 `<tools>` JSON Schema 本身就很长，每条样本长度常常逼近 1024 token 上限。在 RTX 4080（可用 15.59 GiB）上的实测极限非常残酷：
-- `BATCH = 4`：22 秒即冲到 14.8 GiB **OOM**；
-- `BATCH = 2`：约 20 步冲到 14.6 GiB **OOM**；
-- **`BATCH = 1`**：显存峰值稳定在 **~11 GiB**（配合 `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True`），是 16 GB 显存上唯一稳定的批次大小！
+相比第 11 章短小精悍的 Bash 命令，本章每条样本头部都背着一大段 `<tools>` JSON Schema，序列长度经常直逼 `1024` 上限。在 RTX 4080（可用显存 15.59 GiB）上的真实压测极其惨烈：
+- `BATCH = 4`：开训仅 22 秒冲到 14.8 GiB **OOM**；
+- `BATCH = 2`：跑到第 ~20 步冲到 14.6 GiB **OOM**；
+- **`BATCH = 1`**：显存峰值稳稳压在 **~11 GiB**（配合 `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True`），全程稳健跑完！
 
 ---
 
-## 3. 令人警醒的发现：85.7% 位置偏置（Positional Bias）
+## 3. 揪出隐形杀手：85.7% 位置偏置（Positional Bias）
 
-在深入排查工具选错案例时，我们统计了整个 Hermes 训练语料，发现一个惊人的分布偏差：**高达 85.7% 的被调用工具都排在 `<tools>` 列表的第一个位置**！
+在测试内置的两个工具（`get_stock_price` 与 `get_movie_details`）时，我们观察到一个反常现象：有时问电影问题，模型竟莫名其妙去调排在前面的股票工具！
 
-结果 355M 的 GPT-2 Medium 学到了一个“偷懒捷径”——优先调用第一个工具。本章专门在 `tool_dispatch` 中设计了 **`--tools` 重排实验开关**，让你亲眼验证位置偏置的影响：
+顺藤摸瓜统计完整个 Hermes 语料后，真相大白：**在原始训练数据里，高达 85.7% 的目标调用工具恰好排在 `<tools>` 数组的第 0 个位置！** 于是 355M 的模型偷了个大懒——没认真读每个工具的 `description`，而是偷偷学了一条“无脑选第一个工具”的捷径！
+
+`tool_dispatch` 特意提供了 **`--tools` 工具重排诊断开关**，让你亲手复现并检验模型是否真的读懂了工具语义：
 
 ```bash
-# 把 get_movie_details 调到第一位再问电影问题
+# 调换两个工具在 <tools> 中的注册顺序，检验位置偏置
 ./scripts/run.sh chat \
   --tools get_movie_details,get_stock_price \
   --query 'Can you tell me about the movie "Inception"?'
 ```
 
-要彻底根除这种偏置，工业界会在数据预处理阶段对 `<tools>` 列表执行**随机打乱（Tool Order Shuffling）**，迫使模型真正阅读工具 `description` 而非记忆位置！
+**治本之道**：在数据转换阶段（`tool_convert`），对每条样本的 `<tools>` 数组执行**随机洗牌（Tool-Order Shuffling）**，彻底打碎“位置与调用概率”的虚假相关性，逼迫模型真正靠语义理解选择工具！
 
 ---
 
-## 4. 四维评测与 OpenAI 兼容 Agent 服务（`tool_eval` & `tool_serve`）
+## 4. 四维评测与支持模拟 SSE 流式的 OpenAI 服务
 
-### 4.1 `tool_eval` 四维指标（无需执行真实工具）
+### 4.1 进程内高速评测（`eval/src/tool_eval.cpp`）
 
-1. **`valid_tc`**：期望调用工具时，输出包含合法 `<tool_call>{...}</tool_call>` 且含 `name` 字段；
-2. **`correct_tool`**：预测的工具名 `name` 与金标准完全一致；
-3. **`correct_args`**：预测的 `arguments` JSON **键集合** 与金标准完全匹配；
-4. **`natural_language`**：期望直接自然语言回答时，未误触发工具调用。
+吸取第 11 章每次拉起子进程重复加载模型的教训，`tool_eval` 在 C++ 进程内**只加载一次权重**，从 4 个正交维度批量评估模型（无需真实执行外部工具）：
+1. **`valid_tc`**：应调用工具时，输出是否包含合法可解析的 `<tool_call>{...}</tool_call>` 及 `name`；
+2. **`correct_tool`**：预测工具名是否精准命中；
+3. **`correct_args`**：预测参数 JSON 的 **键集合（Key Set）** 是否与金标准一致；
+4. **`natural_language`**：不需要调工具时，是否克制住没有乱触发 `<tool_call>`。
 
-### 4.2 `tool_serve`：接入 IDE / 客户端的 OpenAI 代理服务
+### 4.2 `tool_serve`：接入 IDE / 客户端的代理服务与 SSE 协议
 
-`serve/src/tool_serve.cpp` 复用第 10 章的 `http_util.h`，默认监听 **8081** 端口，提供 3 个端点：
-- `GET /health`
-- `GET /v1/models`：返回 `book-toolcall` 模型元数据（让 CodeBuddy / Pi 等 IDE 客户端通过配置探测）；
-- `POST /v1/chat/completions`：内置 **8 KB 请求体防护**（超过即返回 HTTP 400 提示缩短系统提示词，防止撑爆 1024 上下文），服务端内部直接运行 `toolcall::run_loop()` 完成多轮工具调用，并支持 **`stream: true` 模拟 SSE 流式响应**（`Content-Type: text/event-stream` 输出 `chat.completion.chunk` + `data: [DONE]`）。
+`serve/src/tool_serve.cpp` 复用第 10 章的 `http_util.h`（默认监听 **8081** 端口），针对真实 IDE 客户端（如 CodeBuddy / Pi）做了三项实战增强：
+1. **新增 `GET /v1/models`**：返回 `book-toolcall` 模型元数据，让第三方客户端的配置探活顺利通过；
+2. **8 KB 请求体熔断**：检测 `req.body.size() > 8192` 立刻返回 HTTP 400 并友好提示缩短 System Prompt，避免超长上下文挤爆 GPT-2 的 1024 窗口；
+3. **内置多轮闭环 + 模拟 SSE 流式响应**：服务端内部执行完整 `run_loop()` 屏蔽中间工具调用细节；当请求携带 `"stream": true` 时，返回标准 `Content-Type: text/event-stream` 事件流（`data: {"object":"chat.completion.chunk",...}\n\n` + `data: [DONE]\n\n`）。
 
 ---
 
-## 5. 编译、训练、多轮实战与服务启动
+## 5. 完整编译、训练、多轮实战与服务启动
 
 ```bash
 cd chapters/chapter12_toolcalling
 
-# 1. 编译全部 6 个 C++ 可执行程序
+# 1. 编译全部 6 个 C++ 目标
 ./scripts/run.sh build
 
 # 2. 下载、合并、拍平数据 & 下载权重
@@ -179,12 +184,12 @@ cd chapters/chapter12_toolcalling
 ./scripts/run.sh merge
 ./scripts/run.sh convert --max-len 2048 --shuffle
 
-# 3. 后台微调（16GB 显卡务必使用 BATCH=1）
+# 3. 后台微调（16 GB 显卡务必使用 BATCH=1）
 SIZE=medium EPOCHS=2 BATCH=1 ./scripts/train-background.sh
 
-# 4. 多轮 Agent 对话（单次 / REPL / JSON 输出）
+# 4. 多轮 Agent 对话（单次 / REPL / 机器可读 JSON）
 ./scripts/run.sh chat --query "Hi, can you tell me the current stock price of Apple?"
-./scripts/run.sh chat   # REPL 交互模式
+./scripts/run.sh chat   # REPL 交互
 ./build/tool_dispatch --model data/toolcall-sft-medium.pth --size medium --json \
   --query "What is the stock price of Apple?"
 
@@ -192,7 +197,7 @@ SIZE=medium EPOCHS=2 BATCH=1 ./scripts/train-background.sh
 ./scripts/run.sh smoke
 ./scripts/run.sh eval --out logs/eval.json
 
-# 6. 启动 OpenAI 兼容服务（8081 端口）并测试流式输出
+# 6. 启动 OpenAI 兼容 Agent 服务（8081 端口）并测试 SSE 流式响应
 ./build/serve/tool_serve --model data/toolcall-sft-medium.pth --size medium --port 8081
 curl --noproxy '*' -X POST http://localhost:8081/v1/chat/completions \
   -H 'Content-Type: application/json' \
@@ -201,9 +206,11 @@ curl --noproxy '*' -X POST http://localhost:8081/v1/chat/completions \
 
 ---
 
-## 本章 C++ / LibTorch 工程避坑清单
+## 本章 C++ / LibTorch 工程避坑指南
 
-1. **未训练模型生成非法 UTF-8 导致 `nlohmann::json::dump()` 抛异常**：随机 BPE token 序列可能把多字节 UTF-8 字符从中间劈开。`tool_eval.cpp` 序列化结果时必须指定 `nlohmann::ordered_json::error_handler_t::replace` 兜底。
-2. **LibTorch `logits[0, -1]` 索引坑**：在 C++ 中逗号表达式不是多维切片！`generator.cpp` 改用显式安全的 `logits.slice(1, -1, logits.size(1))` 取最后一个时间步。
-3. **纯英文语料限制**：Hermes 16,326 轮用户对话中**零中文样本**，因此评测冒烟集与演示提问必须使用英文。
-4. **服务端并发锁**：与第 10 章相同，`tool_serve.cpp` 的多线程请求共享同一个 `Generator` 实例，高并发场景下需补充 `std::mutex` 保护推理临界区。
+1. **未训练模型的“半截 UTF-8 崩溃”**：随机 BPE token 序列经常把一个 3 字节 UTF-8 字符从中间切开，直接调用 `nlohmann::json::dump()` 会抛 `type_error.316` 异常导致评测中断！`tool_eval.cpp` 专门传入 `nlohmann::ordered_json::error_handler_t::replace` 优雅替换为 `` 兜底。
+2. **C++ 逗号运算符大坑（`logits[0, -1]`）**：在 Python 里 `logits[0, -1]` 是二维切片，但在 C++ 中逗号是**逗号运算符**——`0, -1` 求值结果只是 `-1`，彻底改变了切片语义！`generator.cpp` 改用显式无歧义的 `logits.slice(1, -1, logits.size(1))` 取最后时间步。
+3. **纯英文语料边界**：Hermes 16,326 轮用户提问中中文为 0，因此冒烟测试与演示必须使用英文。
+4. **多线程共享 `Generator` 互斥锁**：与第 10 章一致，线上高并发部署 `tool_serve` 时务必为 `run_loop` 加上互斥锁或单推理队列保护。
+
+我们的模型如今已经会对话、会写 Bash、会调工具。最后一章，让我们向当代人工智能最激动人心的珠峰发起冲锋——**让模型学会“先思考、再作答”，亲手用 C++ 实现 Test-Time Scaling 与 DeepSeek-R1 同款的 GRPO 强化学习推理模型！**

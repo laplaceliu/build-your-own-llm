@@ -1,56 +1,85 @@
-# 第 6 章：分类微调 — SMS 垃圾短信识别与 GPU 加速
+# 第 6 章：分类微调 — 迁移学习、因果末位池化与局部解冻实战
 
-> 对应代码工程：`chapters/chapter06_finetuning/`（可执行目标：`chapter06_finetuning`）
+> 配套工程：`chapters/chapter06_finetuning/`（可执行目标：`chapter06_finetuning`）
 
-预训练好的 GPT-2 已经具备强大的通用英文语义理解能力。本章展示如何把它迁移到一个具体的监督学习任务——**SMS 垃圾短信二分类（Spam vs Not Spam）**。我们将把 `50257` 维的语言模型输出头替换为 `2` 维分类头，**仅解冻最后 1 层 Transformer Block、最终 LayerNorm 与分类头（约 5.7% 参数）**，在 RTX 4080 上不到 1 分钟就把分类准确率从 50% 瞎猜提升到 **87.5%–100%**。
+第 5 章我们成功唤醒了预训练 GPT-2 Small（1.24 亿参数）。现在面临一个极具现实价值的工程命题：**如何把一个只会“续写文本”的通用语言模型，低成本改造成高精度的文本分类器（SMS 垃圾短信识别：Spam vs Not Spam）？**
+
+本章不仅带你跑通代码，更会把迁移学习背后的四个核心设计抉择讲深、讲透：
+
+1. **为什么预训练语言模型能轻易做好分类？**（通用表征迁移与“全冻结 / 局部解冻 / 全量微调”的权衡）
+2. **为什么原始数据集绝对不能直接拿来训？**（类别不平衡引发的“准确率悖论”）
+3. **在因果自回归模型里，为什么偏偏选“最后一个 Token”的输出做分类，而不是第一个？**（含右侧 Padding 的微妙细节分析！）
+4. **如何借助 `forward_hidden()` 实现零拷贝架构改造，并通过过滤可训练参数省下 94% 的优化器显存？**
 
 ---
 
-## 本章目标与代码结构
+## 本章代码地图
 
 ```text
 chapters/chapter06_finetuning/
 ├── CMakeLists.txt           # 复用 ch2 BPE 与 ch5 safetensors 加载器
-├── include/finetuning.h     # ch6：TSV/CSV 读写、均衡采样、SpamDataset、GPTClassifier、训练与评估
-├── src/main.cpp             # 6.2 数据准备 -> 6.5 替换分类头 -> 6.6 基线 -> 6.7 微调 -> 6.8 实战推理
+├── include/finetuning.h     # ch6：TSV/CSV 读写、均衡采样、SpamDataset、GPTClassifier、训练/评估
+├── src/main.cpp             # 数据均衡 -> 构造分类器 -> 微调前基线 -> 5 轮 GPU 微调 -> 新短信推理
 └── data -> ../../data       # SMSSpamCollection.tsv & gpt2-model.hf.safetensors
 ```
 
 ---
 
-## 1. 数据准备：均衡化采样与右侧填充（§6.2 ~ §6.3）
+## 1. 数据工程第一课：破解“类别不平衡陷阱”
 
-UCI 的 `SMSSpamCollection.tsv` 原始包含 **5,574 条**短信，但类别高度不平衡：正常短信（`ham`）有 **4,827 条**，垃圾短信（`spam`）只有 **747 条**。如果直接训练，模型只要无脑全猜 `ham` 就能拿到 86.6% 的虚假准确率。
+打开 UCI 的 `SMSSpamCollection.tsv`，原始共有 **5,574 条**真实短信：
+- 正常短信（`ham`）：**4,827 条（86.6%）**
+- 垃圾短信（`spam`）：**747 条（13.4%）**
 
-在 `include/finetuning.h` 中我们完成三步数据处理：
+如果你不看分布直接开训，模型只需学会一个偷懒策略——“把每条短信都无脑判成 `ham`”——就能在测试集上轻松拿到 **86.6% 的虚假准确率**，但对垃圾短信的召回率（Recall）却是 **0%**！这就是机器学习经典的**准确率悖论（Accuracy Paradox）**。
 
-1. **欠采样均衡（`create_balanced_dataset`）**：保留全部 747 条 `spam`，随机打乱 `ham`（`std::mt19937(123)`）后截取前 747 条，构成 **1,494 条** 1:1 均衡数据集；
-2. **70 / 10 / 20 切分（`random_split`）**：切分为 `train = 1,045`、`val = 149`、`test = 300`，并保存为规范转义的 `train.csv` / `validation.csv` / `test.csv`；
-3. **动态最大长度 + 右侧填充（`SpamDataset`）**：用 GPT-2 BPE 编码每条短信，取训练集最长序列长度 `max_length = 257`，较短短信在右侧补齐 `pad_token_id = 50256`（`<|endoftext|>`），以 `batch_size = 8` 打包为：
-   - 训练集 **130 batches**（`drop_last = true`），验证集 **19 batches**，测试集 **38 batches**；
-   - 每个批次的 `inputs` 形状为 `[8, 257]`，`labels` 形状为 `[8]`。
+`include/finetuning.h` 通过三步数据工程把地基打牢：
+
+1. **欠采样均衡（`create_balanced_dataset`）**：保留全部 747 条 `spam`，用固定种子 `std::mt19937(123)` 随机打乱 `ham` 后截取等量 747 条，构成 **1,494 条**严格 1:1 的均衡集（此时随机瞎猜的基线准确率精准锚定在 **50%**，模型学没学到东西一目了然）；
+2. **70 / 10 / 20 分层切分（`random_split`）**：切为 `train = 1,045`、`val = 149`、`test = 300`，落地为标准转义的 CSV 文件便于复现与审计；
+3. **等长右侧填充（`SpamDataset`）**：用 GPT-2 BPE 编码全部短信，以训练集最长序列 `max_length = 257` 为准，较短短信在末尾补齐 `pad_token_id = 50256`（`<|endoftext|>`），按 `batch_size = 8` 打包出 **130 个训练 batch / 19 个验证 batch / 38 个测试 batch**（每批 `inputs: [8, 257]`，`labels: [8]`）。
 
 ---
 
-## 2. 架构改造：为什么只看最后一个 Token？（§6.4 ~ §6.5）
+## 2. 架构改造深度剖析：因果模型为何独选“最后一个 Token”？
+
+回忆 BERT 与 GPT 的本质架构差异：
+- **BERT（双向编码器）** 可以看到左右两侧全部词，所以习惯在句首放一个 `[CLS]` token 汇总全句；
+- **GPT（单向因果解码器）** 受上三角掩码约束——**第 0 个位置只能看到自己，第 1 个位置只能看到前 2 个词……全序列中，唯有最后一个位置 $t = T - 1$ 的注意力感受野覆盖了整条输入序列的所有 Token！**
 
 ```mermaid
 flowchart LR
-    In["输入短信 Token IDs<br/>[B, T] (右侧补 50256)"] --> Base["GPT-2 Small 主干 (前 11 层冻结)<br/>仅解冻第 12 层 Block + final_norm"]
-    Base -->|"forward_hidden()"| Hid["隐藏状态<br/>[B, T, 768]"]
-    Hid --> Head["新分类头 out_head<br/>Linear(768 → 2)"]
-    Head --> Logits["[B, T, 2]"]
-    Logits --> Last["切片取最后位置<br/>logits[:, -1, :] → [B, 2]"]
-    Last --> CE["CrossEntropyLoss<br/>预测 ham(0) / spam(1)"]
+    In["输入短信 Token IDs<br/>[B, T] (右侧补 50256)"] --> Frozen["GPT-2 主干前 11 层<br/>🔒 冻结 (requires_grad=false)"]
+    Frozen --> Unfrozen["第 12 层 Block + final_norm<br/>🔥 解冻微调"]
+    Unfrozen -->|"forward_hidden()"| Hid["隐藏表征 [B, T, 768]"]
+    Hid --> Head["🔥 新分类头 out_head<br/>Linear(768 → 2)"]
+    Head --> Slice["仅取末位 logits[:, -1, :]<br/>[B, 2]"]
+    Slice --> Loss["CrossEntropyLoss<br/>0=ham / 1=spam"]
 ```
 
-### 为什么选“最后一个 Token”做分类？
+::: info 深入细节：右侧补齐 `<|endoftext|>` 后，末位其实是 Padding，为何还能工作？
+这是一个非常敏锐的好问题！既然短信短于 257 时，位置 `256` 填的是 `50256`，取 `logits[:, -1, :]` 岂不是在取一个填充符的输出？
 
-因为 GPT 使用**因果注意力掩码**——第 0 个 token 只能看到自己，第 1 个只能看到前两个……**唯有最后一个 token 位置注意力覆盖了整条输入序列的全部前置信息**！因此，取 `logits.index({Slice(), -1, Slice()})` 作为整句表征最符合 GPT 的预训练先验。
+之所以它依然能达到很高的分类精度，是因为在因果注意力下，位置 `256` 的查询向量依然通过注意力权重聚合了前面所有真实短信 Token（以及前面若干 `50256`）的 Value 信息；解冻后的第 12 层注意力学会了把 `50256` 当作一个“句尾总结槽位”去提取前置垃圾特征。
 
-### `ch6::GPTClassifier` 的非侵入式封装与参数冻结
+*进阶优化方向*：在更严谨的生产实现中，我们可以改为**取每条样本各自真实长度的最后一个有效 Token**（`logits[b, real_len[b] - 1, :]`）并引入 `attention_mask`，不仅彻底消除无效 Padding 的干扰，还能让短短信完全不受填充长度影响！
+:::
 
-得益于我们在第 4 章特意预留的 `base_->forward_hidden(x)`，本章无需修改或拷贝 `GPTModel`，直接用组合模式包裹它并替换分类头：
+---
+
+## 3. 局部解冻的艺术：为什么只解冻最后 1 层 + `final_norm` + 分类头？
+
+微调预训练模型时，通常有三种参数更新策略：
+
+| 策略 | 可训练参数占比 | 优点 | 风险 / 缺点 |
+| :--- | :---: | :--- | :--- |
+| **线性探测（只训分类头）** | ~0.001% | 极快、几乎不过拟合 | 特征空间完全僵死，上限受限 |
+| **局部解冻（末层 Block + `final_norm` + 头）** | **~5.7%**（20 个张量） | **兼顾精度、速度与显存**；保留底层通用语法知识，仅重塑顶层任务语义 | 表达力略低于极大规模数据下的全量微调 |
+| **全量微调（全部 12 层）** | 100% | 理论上限最高 | 在仅 1,045 条小样本上极易过拟合，且 `AdamW` 需维护全量动量显存 |
+
+### 利用 `forward_hidden()` 零拷贝包装与显存精打细算
+
+第 4 章我们前瞻性地将 `GPTModel` 拆出了 `forward_hidden(x)`。现在 `ch6::GPTClassifierImpl` 直接以组合模式持有 `base_`（`shared_ptr` 零拷贝），先全局冻结再精准解冻顶层：
 
 ```cpp
 class GPTClassifierImpl : public torch::nn::Module {
@@ -60,11 +89,11 @@ class GPTClassifierImpl : public torch::nn::Module {
     register_module("base", base_);
     out_head_ = register_module("out_head", torch::nn::Linear(emb_dim, num_classes));
 
-    // 1. 先冻结整个预训练主干
+    // 1. 先冻结全部 1.24 亿预训练主干参数
     for (auto& p : base_->named_parameters(/*recurse=*/true)) {
       p.value().set_requires_grad(false);
     }
-    // 2. 仅解冻最后 1 层 TransformerBlock 与 final_norm（外加新 out_head，共 20 个参数张量，约占 5.7%）
+    // 2. 仅解冻最后 1 个 TransformerBlock 与 final_norm（加上 out_head 共 20 个参数张量）
     auto n_blocks = base_->trf_blocks->size();
     auto& last_block = base_->trf_blocks->at<ch4::TransformerBlockImpl>(n_blocks - 1);
     for (auto& p : last_block.named_parameters(/*recurse=*/true)) {
@@ -75,47 +104,54 @@ class GPTClassifierImpl : public torch::nn::Module {
     }
   }
 
-  torch::Tensor forward(const torch::Tensor& x) {
-    return out_head_->forward(base_->forward_hidden(x));  // [B, T, 2]
+  // 只把 requires_grad=true 的参数交给 AdamW，省下 94% 优化器动量显存！
+  std::vector<torch::Tensor> trainable_parameters() {
+    std::vector<torch::Tensor> out;
+    for (auto& p : parameters(/*recurse=*/true)) {
+      if (p.requires_grad()) out.push_back(p);
+    }
+    return out;
   }
   ...
 };
 ```
 
-### §6.5 前向数值精确对齐验证
+> **显存经济学**：`AdamW` 为每个传入的参数额外维护一阶矩 $m$ 和二阶矩 $v$（共 2× 参数显存）。把 `classifier->trainable_parameters()` 而非 `classifier->parameters()` 传给 `AdamW`，瞬间砍掉了 **94% 的优化器状态显存**！
 
-对测试句 `"Do you have time"`（`[5211, 345, 423, 640]`，`manual_seed(123)` 初始化 `Linear(768, 2)`），无论在 CPU 还是禁用 TF32 的 GPU 上，输出张量 `[1, 4, 2]` 与经典教材**逐位一致**：
+---
+
+## 4. 实验验证：从 50% 盲猜到 100% / 87.5% 准确率
+
+### 4.1 微调前数值精确对齐检验（`"Do you have time"`）
+
+在 CPU 与禁用 TF32 的 GPU 上，对 `"Do you have time"`（`[5211, 345, 423, 640]`）运行分类器前向，输出 `[1, 4, 2]` 与参考实现逐位吻合：
 
 ```text
 -1.5854   0.9904
 -3.7235   7.4548
 -2.2661   6.6049
--3.5983   3.9902   <-- 仅使用最后一行参与分类损失计算
+-3.5983   3.9902   <-- 仅取末位行计算二分类 CrossEntropyLoss
 ```
 
----
+### 4.2 5 轮微调演进曲线（`AdamW(lr = 5e-5, weight_decay = 0.1)`）
 
-## 3. 微调实验结果与 GPU 加速（§6.6 ~ §6.8）
-
-优化器只接收可训练参数：`AdamW(classifier->trainable_parameters(), lr = 5e-5, weight_decay = 0.1)`，训练 5 个 Epoch（`eval_freq = 50, eval_iter = 5`）：
-
-| 阶段 | Train Loss | Val Loss | Train Acc | Val Acc |
+| 训练进度 | Train Loss | Val Loss | Train Acc | Val Acc |
 | :--- | :---: | :---: | :---: | :---: |
 | **微调前基线** | `2.1517` | `1.9094` | `48.75%` | `55.00%` |
 | **Ep 1 Step 0** | `1.9717` | `1.7514` | — | — |
-| **Ep 1 结束（Step 100）** | `0.4560` | `0.4587` | `87.50%` | `87.50%` |
-| **Ep 5 结束（Step 600）** | `0.0090` | `0.1600` | **`100.00%`** | **`87.50%`** |
+| **Ep 1 Step 100** | `0.4560` | `0.4587` | `87.50%` | `87.50%` |
+| **Ep 5 Step 600** | `0.0090` | `0.1600` | **`100.00%`** | **`87.50%`** |
 
-- **GPU 加速比**：5 轮微调在 CPU 上需约 **16 分钟**，在 **RTX 4080 GPU** 上**不足 1 分钟**（提速 **15–20 倍**），且数值与 CPU 完全一致。
-- **§6.8 新短信实战推理（`classify_review`）**：
+- **GPU 速度飞跃**：5 轮微调在 CPU 上需约 **16 分钟**，在 **RTX 4080 GPU** 上**不到 1 分钟**（加速 **15–20 倍**）；
+- **新短信实战推理（`classify_review`）**：
   - `"You are a winner you have been specially selected to receive $1000 cash or a $2000 award."` → **`spam`**
   - `"Hey, just wanted to check if we're still on for dinner tonight? Let me know!"` → **`not spam`**
 
-微调完成的分类器自动保存至 `data/review_classifier.pth`。
+最终权重自动保存至 `data/review_classifier.pth`。
 
 ---
 
-## 4. 编译与运行
+## 5. 编译与运行
 
 ```bash
 ./scripts/download-data.sh
@@ -126,9 +162,10 @@ class GPTClassifierImpl : public torch::nn::Module {
 
 ---
 
-## 本章 C++ / LibTorch 避坑清单
+## 本章 C++ / LibTorch 工程避坑指南
 
-1. **新增子模块必须重新 `.to(device)`**：哪怕 `base` 预训练模型早已在 GPU 上，构造 `GPTClassifier` 时新注册的 `out_head_` 默认诞生在 CPU 上！构造完成后必须再调用一次 `classifier->to(device)`。
-2. **只把 `trainable_parameters()` 传给 `AdamW`**：`AdamW` 会为传入的每个参数维护一阶矩 $m$ 和二阶矩 $v$ 两个状态张量。显式过滤出 `requires_grad() == true` 的 20 个张量，可避免为冻结的 94% 主干参数白白分配双倍显存！
-3. **取标量前同步到 CPU**：在 `calc_accuracy_loader` 和 `classify_review` 中，对结果执行 `.to(torch::kCPU)` 后再做打印或 `.item<int64_t>()` 比较，确保代码在 CPU / CUDA 下行为一致。
-4. **全量微调对比**：`GPTClassifier` 提供了 `unfreeze_all()` 方法，你可以轻松将其打开，对比只微调最后一层与全量微调在速度和验证集准确率上的差异（并衔接第 9 章的 LoRA）。
+1. **新挂接的子模块默认诞生在 CPU 上**：即使你已经提前把 `base` 搬上了 GPU，构造 `GPTClassifier` 时新创建的 `out_head_` 仍在 CPU！务必在构造完毕后再执行一次 `classifier->to(device)`。
+2. **打印与标量比较先回 CPU**：在 `calc_accuracy_loader` 与 `classify_review` 中，对预测张量调用 `.to(torch::kCPU)` 后再做 `.item<int64_t>()` 判断或终端输出。
+3. **自由实验扩展**：`GPTClassifier` 保留了 `unfreeze_all()` 方法，你可以解开它对比“局部 5.7% 解冻 vs 100% 全量微调”在耗时与验证准确率上的差异，并自然过渡到第 9 章更优雅的 **LoRA**。
+
+分类微调只能输出离散类别标签，还远不是能自由对话的 AI 助手。下一章，我们将把底座升级至 **3.55 亿参数的 GPT-2 Medium**，解锁大语言模型最核心的魔法——**指令微调（Supervised Fine-Tuning, SFT）**！
